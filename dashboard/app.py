@@ -43,7 +43,7 @@ DATASET_PATH = os.path.join(BASE_DIR, '../datasets/cleaned_tickets.csv')
 FEEDBACK_LOG_PATH = os.path.join(BASE_DIR, '../datasets/feedback_logs.csv')
 
 # Feature Schema Constants (Aligned with 03_data_preprocessing & 04_feature_engineering)
-CAT_COLS = ['product_area', 'issue_type', 'customer_segment', 'channel', 'platform']
+CAT_COLS = ['product_area', 'issue_type', 'customer_segment', 'channel', 'platform', 'customer_sentiment']
 NUM_COLS = [
     'char_count',
     'word_count',
