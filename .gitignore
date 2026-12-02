@@ -1,0 +1,7 @@
+cat << 'EOF' > .gitignore
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+datasets/feedback_logs.csv
+.DS_Store
+EOF
