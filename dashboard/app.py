@@ -8,7 +8,6 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import plotly.express as px
-import plotly.graph_objects as go
 from scipy.sparse import hstack
 from collections import Counter
 
@@ -16,7 +15,15 @@ from sklearn.model_selection import train_test_split
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import OneHotEncoder, RobustScaler
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.utils.class_weight import compute_sample_weight
+
+try:
+    from lightgbm import LGBMClassifier
+    HAS_LGBM = True
+except ImportError:
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    HAS_LGBM = False
 
 import nltk
 from nltk.corpus import stopwords
@@ -42,19 +49,21 @@ MODEL_DIR = os.path.join(BASE_DIR, '../models')
 DATASET_PATH = os.path.join(BASE_DIR, '../datasets/cleaned_tickets.csv')
 FEEDBACK_LOG_PATH = os.path.join(BASE_DIR, '../datasets/feedback_logs.csv')
 
-# Feature Schema Constants (Aligned with 03_data_preprocessing & 04_feature_engineering)
-CAT_COLS = ['product_area', 'issue_type', 'customer_segment', 'channel', 'platform', 'customer_sentiment']
+# Feature Schema Constants (Aligned with updated 04_feature_engineering & 05_model_training)
+CAT_COLS = ['product_area', 'issue_type', 'customer_segment', 'channel', 'platform']
 NUM_COLS = [
     'char_count',
     'word_count',
     'avg_word_len',
     'exclamation_count',
     'question_count',
+    'uppercase_ratio',
     'urgency_keyword_count'
 ]
 URGENCY_PATTERN = (
-    r'\b(urgent|asap|immediately|critical|down|outage|crash|broken|blocker|'
-    r'emergency|security|breach|failed|error|stuck|cannot access)\b'
+    r'(?i)\b(urgent|asap|immediately|critical|down|outage|crash|broken|blocker|'
+    r'emergency|security|breach|failed|error|stuck|cannot access|production|prod|'
+    r'sev1|p1|offline|unusable)\b'
 )
 MAX_WORD_CAP = 200  # Matches outlier truncation cap from 03_data_preprocessing.ipynb
 
@@ -73,7 +82,7 @@ def load_artifacts():
             ohe = preprocessor.named_transformers_['cat']
             return preprocessor, tfidf, ohe, model
     except Exception:
-        pass  # Fall back to fitting directly on the cloud server if OS/Python pickle versions differ
+        pass  # Fall back to fitting directly on the server if OS/Python pickle versions differ
 
     # Server-side self-healing fallback
     if os.path.exists(DATASET_PATH):
@@ -89,16 +98,21 @@ def load_artifacts():
             'priority': ['urgent', 'low'] * 10
         })
 
-    df['cleaned_message'] = df['cleaned_message'].fillna('')
+    df['cleaned_message'] = df['cleaned_message'].fillna('').astype(str)
+    raw_msg = df['message'].fillna('').astype(str) if 'message' in df.columns else df['cleaned_message']
+
     for col in CAT_COLS:
-        df[col] = df[col].fillna('unknown').astype(str).str.strip().str.lower()
+        if col not in df.columns:
+            df[col] = 'missing'
+        df[col] = df[col].fillna('missing').astype(str)
 
     msg = df['cleaned_message']
     df['char_count'] = msg.str.len()
     df['word_count'] = msg.str.split().str.len()
     df['avg_word_len'] = df['char_count'] / (df['word_count'] + 1)
-    df['exclamation_count'] = msg.str.count(r'!')
-    df['question_count'] = msg.str.count(r'\?')
+    df['exclamation_count'] = raw_msg.str.count(r'!')
+    df['question_count'] = raw_msg.str.count(r'\?')
+    df['uppercase_ratio'] = raw_msg.apply(lambda s: sum(1 for c in s if c.isupper()) / (len(s) + 1))
     df['urgency_keyword_count'] = msg.str.count(URGENCY_PATTERN)
 
     feature_cols = ['cleaned_message'] + CAT_COLS + NUM_COLS
@@ -107,21 +121,33 @@ def load_artifacts():
     )
 
     preprocessor = ColumnTransformer([
-        ('text', TfidfVectorizer(max_features=3000, ngram_range=(1, 2), sublinear_tf=True), 'cleaned_message'),
+        (
+            'text',
+            TfidfVectorizer(max_features=5000, ngram_range=(1, 2), min_df=3, sublinear_tf=True),
+            'cleaned_message'
+        ),
         ('cat', OneHotEncoder(handle_unknown='ignore'), CAT_COLS),
         ('num', RobustScaler(), NUM_COLS)
     ])
     X_train_t = preprocessor.fit_transform(X_train)
+    sample_weights = compute_sample_weight(class_weight='balanced', y=y_train) ** 0.5
 
-    model = RandomForestClassifier(
-        n_estimators=100,
-        max_depth=18,
-        min_samples_leaf=5,
-        class_weight='balanced_subsample',
-        random_state=42,
-        n_jobs=-1
-    )
-    model.fit(X_train_t, y_train)
+    if HAS_LGBM:
+        model = LGBMClassifier(
+            n_estimators=400,
+            learning_rate=0.05,
+            num_leaves=63,
+            subsample_for_bin=50000,
+            colsample_bytree=0.8,
+            subsample=0.8,
+            random_state=42,
+            n_jobs=-1,
+            verbose=-1
+        )
+        model.fit(X_train_t, y_train, sample_weight=sample_weights)
+    else:
+        model = LogisticRegression(max_iter=1000, C=1.0, random_state=42)
+        model.fit(X_train_t, y_train, sample_weight=sample_weights)
 
     tfidf = preprocessor.named_transformers_['text']
     ohe = preprocessor.named_transformers_['cat']
@@ -140,9 +166,9 @@ def load_dataset():
         df['cleaned_message'] = df['cleaned_message'].fillna('')
         if 'initial_message' not in df.columns:
             df['initial_message'] = df['cleaned_message']
-        
+
         # Keep columns as standard objects to prevent Categorical aggregation errors with Plotly/Pandas
-        string_cols = ['product_area', 'issue_type', 'customer_segment', 'channel', 'platform', 'priority']
+        string_cols = ['product_area', 'issue_type', 'customer_segment', 'channel', 'platform', 'customer_sentiment', 'priority']
         for col in string_cols:
             if col in df.columns:
                 df[col] = df[col].astype(str)
@@ -156,6 +182,7 @@ def load_dataset():
             'customer_segment': ['enterprise', 'individual'],
             'channel': ['portal', 'email'],
             'platform': ['web', 'windows'],
+            'customer_sentiment': ['very_negative', 'neutral'],
             'priority': ['urgent', 'low']
         })
 
@@ -319,7 +346,11 @@ ROUTING_MAP = {
     'mobile_app': 'Mobile Client Support'
 }
 
-CRITICAL_KEYWORDS = ['crash', 'breach', 'emergency', 'outage', 'offline', 'locked out', 'database down', 'charged twice', 'billed double']
+CRITICAL_KEYWORDS = [
+    'crash', 'breach', 'emergency', 'outage', 'offline',
+    'locked out', 'database down', 'charged twice', 'billed double',
+    'production', 'sev1', 'p1', 'unusable'
+]
 
 
 def clean_text(text):
@@ -332,14 +363,13 @@ def clean_text(text):
     text = re.sub(r'[^a-z0-9\s!?.,-]', ' ', text)
     words = text.split()
     words = [lemmatizer.lemmatize(w) for w in words if w not in stop_words]
-    # Outlier length cap consistent with 03_data_preprocessing.ipynb
     if len(words) > MAX_WORD_CAP:
         words = words[:MAX_WORD_CAP]
     return " ".join(words)
 
 
 def extract_numerical_signals(raw_text, cleaned_msg):
-    """Computes the 6 engineered numerical signals expected by preprocessor.pkl."""
+    """Computes the 7 engineered numerical signals expected by the updated preprocessor.pkl."""
     raw_str = str(raw_text or '')
     clean_str = str(cleaned_msg or '')
     char_count = len(clean_str)
@@ -347,13 +377,15 @@ def extract_numerical_signals(raw_text, cleaned_msg):
     avg_word_len = char_count / (word_count + 1)
     exclamation_count = raw_str.count('!')
     question_count = raw_str.count('?')
-    urgency_keyword_count = len(re.findall(URGENCY_PATTERN, raw_str.lower()))
+    uppercase_ratio = sum(1 for c in raw_str if c.isupper()) / (len(raw_str) + 1)
+    urgency_keyword_count = len(re.findall(URGENCY_PATTERN, clean_str))
     return {
         'char_count': char_count,
         'word_count': word_count,
         'avg_word_len': avg_word_len,
         'exclamation_count': exclamation_count,
         'question_count': question_count,
+        'uppercase_ratio': uppercase_ratio,
         'urgency_keyword_count': urgency_keyword_count
     }
 
@@ -367,11 +399,11 @@ def highlight_keywords_in_text(raw_text):
 def apply_domain_business_rules(raw_text, issue_type, raw_probs, classes):
     prob_dict = dict(zip(classes, raw_probs))
     text_lower = raw_text.lower()
-    
-    urgent_keywords = ['crash', 'breach', 'emergency', 'outage', 'offline', 'locked out', 'database down']
-    high_keywords = ['charged twice', 'billed double', 'duplicate charge', '2fa not working']
+
+    urgent_keywords = ['crash', 'breach', 'emergency', 'outage', 'offline', 'locked out', 'database down', 'sev1', 'p1']
+    high_keywords = ['charged twice', 'billed double', 'duplicate charge', '2fa not working', 'production']
     low_keywords = ['billing address', 'contact name', 'update invoice', 'customize dashboard']
-    
+
     if any(kw in text_lower for kw in urgent_keywords) or issue_type == 'security_concern':
         prob_dict['urgent'] = prob_dict.get('urgent', 0) + 0.55
         prob_dict['high'] = prob_dict.get('high', 0) + 0.25
@@ -383,10 +415,10 @@ def apply_domain_business_rules(raw_text, issue_type, raw_probs, classes):
 
     total_score = sum(prob_dict.values())
     adjusted_probs = {k: v / total_score for k, v in prob_dict.items()}
-    
+
     top_class = max(adjusted_probs, key=adjusted_probs.get)
     confidence = adjusted_probs[top_class] * 100
-    
+
     return top_class, adjusted_probs, confidence
 
 
@@ -396,11 +428,11 @@ def predict_single_ticket(text, prod, issue, seg, chan, plat):
 
     row_dict = {
         'cleaned_message': cleaned_msg,
-        'product_area': str(prod).strip().lower(),
-        'issue_type': str(issue).strip().lower(),
-        'customer_segment': str(seg).strip().lower(),
-        'channel': str(chan).strip().lower(),
-        'platform': str(plat).strip().lower(),
+        'product_area': str(prod or 'missing').strip().lower(),
+        'issue_type': str(issue or 'missing').strip().lower(),
+        'customer_segment': str(seg or 'missing').strip().lower(),
+        'channel': str(chan or 'missing').strip().lower(),
+        'platform': str(plat or 'missing').strip().lower(),
         **num_signals
     }
     input_df = pd.DataFrame([row_dict])
@@ -412,6 +444,9 @@ def predict_single_ticket(text, prod, issue, seg, chan, plat):
         X_text = tfidf.transform([cleaned_msg])
         X_cat = ohe.transform(input_df[CAT_COLS])
         X_full = hstack([X_text, X_cat])
+
+    if type(model).__name__ == "HistGradientBoostingClassifier" and hasattr(X_full, "toarray"):
+        X_full = X_full.toarray()
 
     raw_probs = model.predict_proba(X_full)[0]
     return apply_domain_business_rules(text, issue, raw_probs, model.classes_)
@@ -442,6 +477,7 @@ def format_feature_name(name):
         'avg_word_len': 'Numerical Signal: Average Word Length',
         'exclamation_count': 'Numerical Signal: Exclamation Count (!)',
         'question_count': 'Numerical Signal: Question Mark Count (?)',
+        'uppercase_ratio': 'Numerical Signal: Capitalization Ratio (CAPS)',
         'urgency_keyword_count': 'Numerical Signal: Urgency Keyword Matches'
     }
     if clean_name in num_label_map:
@@ -597,7 +633,8 @@ if nav_option == "Dataset Overview":
             * **`customer_segment`**: Tier of customer account (Enterprise, Small Business, Individual).
             * **`channel`**: Channel used to open ticket (Web Form, In-App, Email, Chat).
             * **`platform`**: Platform OS/Client (Web, iOS, Android, Windows).
-            * **`word_count` / `char_count`**: Outlier-capped text length & urgency signal metrics.
+            * **`uppercase_ratio` & `urgency_keyword_count`**: Engineered text urgency & formatting intensity metrics.
+            * **`word_count` / `char_count`**: Outlier-capped text length signals.
             * **`priority`**: Ground truth SLA target (Urgent, High, Medium, Low).
             """)
 
@@ -755,13 +792,13 @@ elif nav_option == "Model Details & XAI":
     <div class='info-card'>
         <h4 style='color:#0369A1; margin:0 0 6px 0; font-weight:700;'>How to Read This Dashboard</h4>
         <p style='color:#1E293B; margin:0; font-size:0.92rem; line-height:1.6;'>
-            Every support ticket has multiple details (such as the submission channel, customer tier, or words like "crash"). 
+            Every support ticket combines text signals (words, punctuation, capitalization) and ticket metadata (product area, issue type, customer tier). 
             The AI model weighs these factors together to assign a final priority score. <strong>Longer bars indicate a factor that has a higher impact on decisions.</strong>
         </p>
     </div>
     """, unsafe_allow_html=True)
 
-    # Extract feature names & importances dynamically from unified preprocessor or legacy encoders
+    # Extract feature names & normalized importances dynamically
     if preprocessor is not None:
         all_feature_names = preprocessor.get_feature_names_out()
     else:
@@ -770,14 +807,23 @@ elif nav_option == "Model Details & XAI":
         all_feature_names = np.concatenate([tfidf_feature_names, cat_feature_names])
 
     if hasattr(model, 'feature_importances_'):
-        importances = model.feature_importances_
+        raw_imp = model.feature_importances_.astype(float)
+        # Normalize split-count importances (e.g., LightGBM) to relative share (0 to 1)
+        importances = raw_imp / raw_imp.sum() if raw_imp.sum() > 0 else raw_imp
     elif hasattr(model, 'coef_'):
         importances = np.abs(model.coef_).mean(axis=0)
     else:
         importances = np.zeros(len(all_feature_names))
 
     total_features_count = len(all_feature_names)
-    model_arch_name = type(model).__name__.replace('Classifier', ' Classifier').replace('Regression', ' Regression')
+    raw_cls_name = type(model).__name__
+    model_arch_map = {
+        'LGBMClassifier': 'LightGBM Gradient Boosting',
+        'RandomForestClassifier': 'Random Forest Classifier',
+        'LogisticRegression': 'Logistic Regression',
+        'HistGradientBoostingClassifier': 'HistGradientBoosting'
+    }
+    model_arch_name = model_arch_map.get(raw_cls_name, raw_cls_name)
 
     col_x1, col_x2, col_x3 = st.columns(3)
     with col_x1:
@@ -785,7 +831,7 @@ elif nav_option == "Model Details & XAI":
         <div class='metric-card'>
             <p style='color:#64748B; font-size:0.8rem; font-weight:600; margin:0;'>MODEL ARCHITECTURE</p>
             <h3 style='color:#0F172A; margin:4px 0 0 0; font-weight:700;'>{model_arch_name}</h3>
-            <p style='color:#64748B; font-size:0.82rem; margin:4px 0 0 0;'>Leak-free pipeline with balanced class weighting.</p>
+            <p style='color:#64748B; font-size:0.82rem; margin:4px 0 0 0;'>Leak-free pipeline with smoothed class weights.</p>
         </div>
         """, unsafe_allow_html=True)
     with col_x2:
@@ -799,9 +845,9 @@ elif nav_option == "Model Details & XAI":
     with col_x3:
         st.markdown("""
         <div class='metric-card'>
-            <p style='color:#64748B; font-size:0.8rem; font-weight:600; margin:0;'>TOP INFLUENCING CATEGORY</p>
-            <h3 style='color:#0284C7; margin:4px 0 0 0; font-weight:700;'>Submission Channel</h3>
-            <p style='color:#64748B; font-size:0.82rem; margin:4px 0 0 0;'>Tickets submitted in-app or via mobile forms carry strong weight.</p>
+            <p style='color:#64748B; font-size:0.8rem; font-weight:600; margin:0;'>IMBALANCE STRATEGY</p>
+            <h3 style='color:#0284C7; margin:4px 0 0 0; font-weight:700;'>Smoothed Weighting</h3>
+            <p style='color:#64748B; font-size:0.82rem; margin:4px 0 0 0;'>Protects rare Urgent tickets without over-flagging.</p>
         </div>
         """, unsafe_allow_html=True)
 
@@ -813,9 +859,9 @@ elif nav_option == "Model Details & XAI":
             "Filter Factors by Category", 
             [
                 "All Factors",
-                "Metadata Only (Channel, Tier, Platform)",
+                "Metadata Only (Channel, Tier, Platform, Product, Issue)",
                 "Keywords Only (Text Phrases)",
-                "Numerical Signals Only (Length, Urgency Counts)"
+                "Numerical Signals Only (Length, CAPS, Urgency Counts)"
             ]
         )
     
@@ -825,11 +871,11 @@ elif nav_option == "Model Details & XAI":
         'Importance': importances
     })
 
-    if feature_filter == "Metadata Only (Channel, Tier, Platform)":
+    if feature_filter == "Metadata Only (Channel, Tier, Platform, Product, Issue)":
         fi_df = fi_df[fi_df['Formatted_Feature'].str.contains("Product Area|Issue Type|Customer Tier|Channel|Platform")]
     elif feature_filter == "Keywords Only (Text Phrases)":
         fi_df = fi_df[fi_df['Formatted_Feature'].str.contains("Word Keyword")]
-    elif feature_filter == "Numerical Signals Only (Length, Urgency Counts)":
+    elif feature_filter == "Numerical Signals Only (Length, CAPS, Urgency Counts)":
         fi_df = fi_df[fi_df['Formatted_Feature'].str.contains("Numerical Signal")]
 
     fi_df = fi_df.sort_values('Importance', ascending=False).head(top_n).sort_values('Importance', ascending=True)
@@ -861,15 +907,15 @@ elif nav_option == "Model Details & XAI":
 
     with st.expander("Learn How the AI Model Evaluates Tickets (Plain-English Summary)"):
         st.markdown("""
-        #### 1. Submission Channel Impact
-        * **In-App & Email Forms:** Support requests submitted directly through embedded app widgets or emergency support forms naturally carry high decision weight, as they typically represent active user sessions or critical operational issues.
+        #### 1. Gradient Boosted Decision Trees & Imbalance Calibration
+        * **Smoothed Class Weighting:** Because `Urgent` incidents make up a small fraction of incoming support volume, the classifier applies square-root balanced sample weights (`weight^0.5`) during training—boosting recall on critical issues without flooding agents with false alarms.
 
-        #### 2. Customer Tier Prioritization
-        * **Enterprise vs. Individual:** Tickets coming from enterprise-tier accounts automatically receive a priority score boost to align with strict service-level agreements (SLAs).
+        #### 2. Customer Tier, Product Area & Issue Type
+        * **Business Context:** Enterprise-tier accounts, security concerns, and core authentication/billing modules carry stronger SLA sensitivity than routine account or reporting requests.
 
-        #### 3. Text, Urgency Counts & Keyword Analysis (NLP)
-        * **Trigger Words & Urgency Signals:** Phrases like `"crash"`, `"database down"`, `"security breach"`, or `"charged twice"`—along with exclamation marks and urgency keyword counts—push predictions toward **URGENT** or **HIGH** priority levels.
-        * **Standard Requests:** Inquiries containing words like `"billing address"`, `"update contact"`, or `"dashboard customization"` are routed to **LOW** or **MEDIUM** queues.
+        #### 3. Text, Capitalization & Urgency Signal Analysis (NLP)
+        * **Trigger Words & Formatting Intensity:** Phrases like `"crash"`, `"database down"`, `"security breach"`, `"production"`, or `"sev1"`—combined with exclamation counts (`!`) and uppercase capitalization ratios—push predictions toward **URGENT** or **HIGH** priority queues.
+        * **Standard Requests:** Routine inquiries such as `"billing address"`, `"update contact"`, or `"customize dashboard"` are routed to **LOW** or **MEDIUM** queues.
         """)
 
 # ------------------------------------------
@@ -881,7 +927,7 @@ elif nav_option == "Single Ticket Prediction":
     col1, col2 = st.columns([2, 1])
     
     with col1:
-        initial_message = st.text_area("Issue Details / Narrative", height=180, placeholder="Enter ticket description...")
+        initial_message = st.text_area("Issue Details / Narrative", height=220, placeholder="Enter ticket description...")
         if initial_message.strip():
             st.markdown("<strong>Detected Trigger Keywords:</strong>", unsafe_allow_html=True)
             st.markdown(highlight_keywords_in_text(initial_message), unsafe_allow_html=True)
